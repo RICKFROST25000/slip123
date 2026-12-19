@@ -16,13 +16,13 @@ pub(crate) fn build_picoquic(
     let root = locate_repo_root().ok_or("Could not locate repository root for picoquic build")?;
     let script = root.join("scripts").join("build_picoquic.sh");
     if !script.exists() {
-        return Err("scripts/build_picoquic.sh not found; run git submodule update --init --recursive vendor/picoquic".into());
+        return Err("scripts/build_picoquic.sh not found; ensure the patched project includes the build script".into());
     }
     let picoquic_dir = env::var_os("PICOQUIC_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| root.join("vendor").join("picoquic"));
     if !picoquic_dir.exists() {
-        return Err("picoquic submodule missing; run git submodule update --init --recursive vendor/picoquic".into());
+        return Err("picoquic source is missing; download or provide vendor/picoquic before building".into());
     }
     let build_dir = env::var_os("PICOQUIC_BUILD_DIR")
         .map(PathBuf::from)
@@ -30,9 +30,10 @@ pub(crate) fn build_picoquic(
 
     let mut command = Command::new(script);
     command
-        .env("PICOQUIC_DIR", picoquic_dir)
-        .env("PICOQUIC_BUILD_DIR", build_dir)
+        .env("PICOQUIC_DIR", &picoquic_dir)
+        .env("PICOQUIC_BUILD_DIR", &build_dir)
         .env("PICOQUIC_TARGET", target);
+
     if target.contains("android") {
         if let Ok(value) = env::var("ANDROID_NDK_HOME") {
             command.env("ANDROID_NDK_HOME", value);
@@ -44,25 +45,63 @@ pub(crate) fn build_picoquic(
             command.env("ANDROID_PLATFORM", value);
         }
     }
-    if let Some(root) = &openssl_paths.root {
-        command.env("OPENSSL_ROOT_DIR", root);
+
+    // Pass the concrete static OpenSSL archives to CMake. On Android,
+    // FindOpenSSL can identify the vendored headers/version but may fail to
+    // locate libcrypto.a automatically, even when OPENSSL_USE_STATIC_LIBS is
+    // enabled. Explicit paths remove that ambiguity.
+    if let Some(openssl_root) = openssl_paths.root.as_deref() {
+        command.env("OPENSSL_ROOT_DIR", openssl_root);
+        command.env("OPENSSL_USE_STATIC_LIBS", "TRUE");
+
+        let crypto_lib = find_openssl_lib(openssl_root, "crypto").ok_or_else(|| {
+            format!(
+                "Vendored OpenSSL libcrypto.a was not found under {}",
+                openssl_root.display()
+            )
+        })?;
+        let ssl_lib = find_openssl_lib(openssl_root, "ssl").ok_or_else(|| {
+            format!(
+                "Vendored OpenSSL libssl.a was not found under {}",
+                openssl_root.display()
+            )
+        })?;
+
+        command.env("OPENSSL_CRYPTO_LIBRARY", &crypto_lib);
+        command.env("OPENSSL_SSL_LIBRARY", &ssl_lib);
+        eprintln!(
+            "cargo:warning=Using vendored OpenSSL static archives: crypto={}, ssl={}",
+            crypto_lib.display(),
+            ssl_lib.display()
+        );
     }
+    if let Some(include) = &openssl_paths.include {
+        command.env("OPENSSL_INCLUDE_DIR", include);
+    }
+
     let prefer_static_openssl = cfg!(feature = "openssl-static");
     let openssl_no_vendor = env::var_os("OPENSSL_NO_VENDOR").is_some();
     let explicit_static = env::var_os("OPENSSL_USE_STATIC_LIBS").is_some();
     if prefer_static_openssl && !openssl_no_vendor && !explicit_static {
         command.env("OPENSSL_USE_STATIC_LIBS", "TRUE");
     }
-    if let Some(include) = &openssl_paths.include {
-        command.env("OPENSSL_INCLUDE_DIR", include);
-    }
+
     let status = command.status()?;
     if !status.success() {
-        return Err(
-            "picoquic auto-build failed (run scripts/build_picoquic.sh for details)".into(),
-        );
+        return Err("picoquic auto-build failed (run scripts/build_picoquic.sh for details)".into());
     }
     Ok(())
+}
+
+/// Find a static lib<name>.a in the vendored OpenSSL installation.
+fn find_openssl_lib(root: &Path, name: &str) -> Option<PathBuf> {
+    let filename = format!("lib{}.a", name);
+    let candidates = [
+        root.join("lib").join(&filename),
+        root.join("lib64").join(&filename),
+        root.join(&filename),
+    ];
+    candidates.into_iter().find(|path| path.is_file())
 }
 
 pub(crate) fn locate_picoquic_include_dir() -> Option<PathBuf> {
