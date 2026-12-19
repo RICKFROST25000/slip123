@@ -1,30 +1,5 @@
 name: Android libs
 
-# Cross-compiles slipstream-client and slipstream-server for Android and
-# packages them as jniLibs/<abi>/lib*.so, ready to drop into an Android
-# Studio project's app/src/main/jniLibs/ directory. Android's APK installer
-# auto-extracts files matching lib*.so under jniLibs/<abi>/ to the app's
-# native library directory and marks them executable, which is the standard
-# trick for shipping an arbitrary native CLI binary inside an APK (rename it
-# to libslipstream-client.so; it's still a plain ELF executable, not an
-# actual shared library, and your app runs it via `exec` from
-# applicationInfo.nativeLibraryDir rather than dlopen-ing it).
-#
-# This workflow is additive: it does not touch ci.yml or release.yml, and it
-# reuses only the Android cross-compile support that scripts/build_picoquic.sh
-# already has built in (ANDROID_NDK_HOME / ANDROID_ABI / ANDROID_PLATFORM
-# detection via the TARGET env var containing "android") — no changes to the
-# existing build scripts were needed.
-#
-# UNVERIFIED: this has not actually been run. The existing CI/release jobs
-# build picoquic against system OpenSSL (apt's libssl-dev on Linux), which
-# has no Android equivalent, so this workflow instead enables the
-# `openssl-vendored` Cargo feature (openssl-sys cross-compiling OpenSSL from
-# source via the NDK toolchain) — a code path that exists in Cargo.toml but,
-# as far as this repo's own CI shows, isn't exercised by any existing job.
-# Treat the first run of this workflow as the real test of that path, not
-# this comment.
-
 on:
   workflow_dispatch:
     inputs:
@@ -37,8 +12,9 @@ on:
     branches: [main]
     paths:
       - "crates/**"
-      - "vendor/picoquic"
-      - "scripts/build_picoquic.sh"
+      - "scripts/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
       - ".github/workflows/android.yml"
 
 permissions:
@@ -46,6 +22,16 @@ permissions:
 
 env:
   NDK_VERSION: r27c
+  PICOQUIC_REPO: EndPositive/slipstream-picoquic
+  PICOQUIC_REF: master
+
+  # openssl-vendored builds STATIC libraries only (libcrypto.a, libssl.a).
+  # CMake's find_package(OpenSSL) defaults to searching for shared .so files.
+  # Without this, the OpenSSL headers are found (version 3.6.2 reported) but
+  # the library lookup fails with:
+  #   Could NOT find OpenSSL ... (missing: OPENSSL_CRYPTO_LIBRARY)
+  # Setting OPENSSL_USE_STATIC_LIBS=TRUE makes FindOpenSSL search for .a.
+  OPENSSL_USE_STATIC_LIBS: "TRUE"
 
 jobs:
   build-android-libs:
@@ -56,40 +42,70 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # arm64-v8a covers essentially all real Android phones/tablets from
-          # the last several years, including yours.
           - abi: arm64-v8a
             rust_target: aarch64-linux-android
             ndk_clang_triple: aarch64-linux-android
-          # armeabi-v7a is for older 32-bit ARM devices. x86_64 (emulator)
-          # was left out to keep this focused; re-add it later if you ever
-          # need to test in the Android Studio emulator.
           - abi: armeabi-v7a
             rust_target: armv7-linux-androideabi
-            # NDK's clang wrapper for this one is "armv7a", not "armv7" (an
-            # NDK naming quirk, independent of the Rust target triple).
             ndk_clang_triple: armv7a-linux-androideabi
     steps:
+      # v6.0.3 includes "Fix checkout init for SHA-256 repositories".
       - name: Check out repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v6.0.3
         with:
-          submodules: recursive
+          fetch-depth: 0
 
-      - name: Verify Picoquic submodule
+      - name: Download picoquic source (no git needed)
         shell: bash
         run: |
-          if [[ ! -f vendor/picoquic/picoquic/picoquic_internal.h ]]; then
-            echo "Picoquic submodule is missing or not initialized." >&2
-            echo "Ensure vendor/picoquic is committed as a Git submodule and checkout uses submodules: recursive." >&2
-            git submodule status --recursive || true
+          set -euo pipefail
+          echo "Downloading ${PICOQUIC_REPO} @ ${PICOQUIC_REF} ..."
+          curl -fL -o /tmp/picoquic.zip \
+            "https://github.com/${PICOQUIC_REPO}/archive/refs/heads/${PICOQUIC_REF}.zip"
+
+          rm -rf /tmp/picoquic-extract
+          mkdir -p /tmp/picoquic-extract
+          unzip -q /tmp/picoquic.zip -d /tmp/picoquic-extract
+
+          rm -rf vendor/picoquic
+          mkdir -p vendor/picoquic
+          extracted_dir=$(find /tmp/picoquic-extract -mindepth 1 -maxdepth 1 -type d | head -1)
+          if [[ -n "${extracted_dir}" && -d "${extracted_dir}" ]]; then
+            cp -a "${extracted_dir}/." vendor/picoquic/
+          else
+            echo "::error::Failed to locate extracted picoquic directory"
+            ls -la /tmp/picoquic-extract || true
             exit 1
           fi
+
+          rm -rf /tmp/picoquic.zip /tmp/picoquic-extract
+
+          echo "── vendor/picoquic contents ──"
+          ls -la vendor/picoquic | head -20
+          test -f vendor/picoquic/picoquic/picoquic_internal.h || {
+            echo "::error::picoquic_internal.h not found after extraction"
+            find vendor/picoquic -maxdepth 3 -type d | head -20
+            exit 1
+          }
+          echo "picoquic source downloaded and verified."
+
+      - name: Ensure build scripts are executable
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod +x scripts/*.sh 2>/dev/null || true
+          test -x scripts/build_picoquic.sh || {
+            echo "::error::scripts/build_picoquic.sh not executable"
+            ls -la scripts/ || true
+            exit 1
+          }
+          echo "scripts/build_picoquic.sh is executable"
 
       - name: Install host build dependencies
         shell: bash
         run: |
           sudo apt-get update
-          sudo apt-get install -y binutils cmake pkg-config python3
+          sudo apt-get install -y binutils cmake ninja-build pkg-config python3 git curl unzip
 
       - name: Set up Android NDK
         id: setup-ndk
@@ -113,56 +129,80 @@ jobs:
           clang="${toolchain_bin}/${{ matrix.ndk_clang_triple }}${api}-clang"
           clangxx="${toolchain_bin}/${{ matrix.ndk_clang_triple }}${api}-clang++"
           ar="${toolchain_bin}/llvm-ar"
+          ranlib="${toolchain_bin}/llvm-ranlib"
 
           if [[ ! -x "${clang}" ]]; then
             echo "Expected NDK clang not found at ${clang}" >&2
             ls "${toolchain_bin}" >&2 || true
             exit 1
           fi
+          if [[ ! -x "${ranlib}" ]]; then
+            echo "Expected NDK llvm-ranlib not found at ${ranlib}" >&2
+            ls "${toolchain_bin}" >&2 || true
+            exit 1
+          fi
 
-          # Consumed directly by scripts/build_picoquic.sh (via build.rs),
-          # which already auto-detects Android targets from TARGET and reads
-          # exactly these three variables -- see crates/slipstream-ffi/build/picoquic.rs
-          # and scripts/build_picoquic.sh.
+          rust_target="${{ matrix.rust_target }}"
+          rust_target_u="$(echo "${rust_target}" | tr '-' '_')"
+
           echo "ANDROID_NDK_HOME=${ndk_root}" >> "$GITHUB_ENV"
           echo "ANDROID_ABI=${{ matrix.abi }}" >> "$GITHUB_ENV"
           echo "ANDROID_PLATFORM=android-${api}" >> "$GITHUB_ENV"
 
-          # Consumed by the `cc`/`cmake` crates (anything else in the build
-          # that shells out to a C/C++ compiler) and by openssl-sys's
-          # vendored build (openssl-src), which cross-compiles using
-          # whatever CC it finds for the target.
-          rust_target_env="$(echo "${{ matrix.rust_target }}" | tr '-' '_')"
-          echo "CC_${rust_target_env}=${clang}" >> "$GITHUB_ENV"
-          echo "CXX_${rust_target_env}=${clangxx}" >> "$GITHUB_ENV"
-          echo "AR_${rust_target_env}=${ar}" >> "$GITHUB_ENV"
+          echo "CC_${rust_target}=${clang}"        >> "$GITHUB_ENV"
+          echo "CXX_${rust_target}=${clangxx}"      >> "$GITHUB_ENV"
+          echo "AR_${rust_target}=${ar}"            >> "$GITHUB_ENV"
+          echo "RANLIB_${rust_target}=${ranlib}"    >> "$GITHUB_ENV"
 
-          # The patched slipstream-ffi build helper reads these exact names
-          # for its hand-written Android C compilation and static archive step.
-          # Without them it can fall back to the host compiler/ar.
+          echo "CC_${rust_target_u}=${clang}"       >> "$GITHUB_ENV"
+          echo "CXX_${rust_target_u}=${clangxx}"    >> "$GITHUB_ENV"
+          echo "AR_${rust_target_u}=${ar}"          >> "$GITHUB_ENV"
+          echo "RANLIB_${rust_target_u}=${ranlib}"  >> "$GITHUB_ENV"
+
+          echo "AR=${ar}"         >> "$GITHUB_ENV"
+          echo "RANLIB=${ranlib}" >> "$GITHUB_ENV"
+
+          echo "${toolchain_bin}" >> "$GITHUB_PATH"
+
           echo "RUST_ANDROID_GRADLE_CC=${clang}" >> "$GITHUB_ENV"
           echo "RUST_ANDROID_GRADLE_AR=${ar}" >> "$GITHUB_ENV"
 
-          # Consumed by Cargo itself for the final link of the Rust binary.
-          target_screaming="$(echo "${{ matrix.rust_target }}" | tr '[:lower:]-' '[:upper:]_')"
+          target_screaming="$(echo "${rust_target}" | tr '[:lower:]-' '[:upper:]_')"
           echo "CARGO_TARGET_${target_screaming}_LINKER=${clang}" >> "$GITHUB_ENV"
+
+          ln -sf "${ranlib}" "${toolchain_bin}/arm-linux-androideabi-ranlib"
+          ln -sf "${ranlib}" "${toolchain_bin}/aarch64-linux-android-ranlib"
+          ln -sf "${ar}"     "${toolchain_bin}/arm-linux-androideabi-ar"
+          ln -sf "${ar}"     "${toolchain_bin}/aarch64-linux-android-ar"
 
       - name: Build slipstream-client (Android)
         shell: bash
+        env:
+          GIT_TERMINAL_PROMPT: "0"
         run: |
-          # Build only the Picoquic core libraries required by Slipstream.
-          # This avoids optional Picotls CLI/test tools that depend on OpenSSL
-          # stdio APIs not exposed by the Android vendored OpenSSL build.
           cargo build -p slipstream-client --release \
             --target ${{ matrix.rust_target }} \
-            --features "slipstream-ffi/openssl-vendored,slipstream-ffi/picoquic-minimal-build"
+            --features "openssl-vendored,picoquic-minimal-build"
 
       - name: Build slipstream-server (Android)
         shell: bash
+        env:
+          GIT_TERMINAL_PROMPT: "0"
         run: |
           cargo build -p slipstream-server --release \
             --target ${{ matrix.rust_target }} \
-            --features "slipstream-ffi/openssl-vendored,slipstream-ffi/picoquic-minimal-build"
+            --features "openssl-vendored,picoquic-minimal-build"
+
+      - name: Dump picoquic build logs (on failure)
+        if: failure()
+        shell: bash
+        run: |
+          echo "── .picoquic-build contents ──"
+          find .picoquic-build -maxdepth 3 -type f \( -name '*.log' -o -name 'CMakeError.log' \) 2>/dev/null | head -20
+          for f in $(find .picoquic-build -name 'CMakeError.log' -o -name 'CMakeOutput.log' 2>/dev/null | head -5); do
+            echo "── $f ──"
+            tail -200 "$f"
+          done
 
       - name: Package as jniLibs
         shell: bash
@@ -171,10 +211,6 @@ jobs:
           out_dir="jniLibs/${{ matrix.abi }}"
           mkdir -p "${out_dir}"
           bin_dir="target/${{ matrix.rust_target }}/release"
-          # Renamed to lib*.so so the Android installer auto-extracts these
-          # from the APK to applicationInfo.nativeLibraryDir and marks them
-          # executable. They are still plain ELF executables, not real
-          # shared libraries -- your app should `exec` them, not dlopen them.
           cp "${bin_dir}/slipstream-client" "${out_dir}/libslipstream-client.so"
           cp "${bin_dir}/slipstream-server" "${out_dir}/libslipstream-server.so"
           chmod 755 "${out_dir}"/*.so
@@ -186,34 +222,22 @@ jobs:
           case "${{ matrix.abi }}" in
             arm64-v8a) expected_machine="AArch64" ;;
             armeabi-v7a) expected_machine="ARM" ;;
-            *)
-              echo "Unexpected Android ABI: ${{ matrix.abi }}" >&2
-              exit 1
-              ;;
+            *) echo "Unexpected Android ABI: ${{ matrix.abi }}"; exit 1 ;;
           esac
-
           for binary in \
             "jniLibs/${{ matrix.abi }}/libslipstream-client.so" \
             "jniLibs/${{ matrix.abi }}/libslipstream-server.so"; do
-            if [[ ! -x "${binary}" ]]; then
-              echo "Missing or non-executable binary: ${binary}" >&2
-              exit 1
-            fi
-
-            header="$(readelf -h "${binary}")" || {
-              echo "Not a readable ELF executable: ${binary}" >&2
+            [[ -x "${binary}" ]] || { echo "Missing or non-executable: ${binary}"; exit 1; }
+            machine="$(readelf -h "${binary}" | awk -F: '/Machine:/ { sub(/^[[:space:]]+/, "", $2); print $2 }')"
+            [[ "${machine}" == "${expected_machine}" ]] || {
+              echo "Wrong ELF arch for ${{ matrix.abi }}: ${binary} reports '${machine}', expected '${expected_machine}'"
               exit 1
             }
-            machine="$(printf '%s\n' "${header}" | awk -F: '/Machine:/ { sub(/^[[:space:]]+/, "", $2); print $2 }')"
-            if [[ "${machine}" != "${expected_machine}" ]]; then
-              echo "Wrong ELF architecture for ${{ matrix.abi }}: ${binary} reports '${machine}', expected '${expected_machine}'." >&2
-              exit 1
-            fi
             echo "Verified ${binary}: ${machine}"
           done
 
       - name: Upload jniLibs artifact
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@v4
         with:
           name: jniLibs-${{ matrix.abi }}
           path: jniLibs/${{ matrix.abi }}
@@ -226,7 +250,7 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: Download all ABI artifacts
-        uses: actions/download-artifact@v7
+        uses: actions/download-artifact@v4
         with:
           pattern: jniLibs-*
           path: jniLibs-download
@@ -244,7 +268,7 @@ jobs:
           find jniLibs -type f | sort
 
       - name: Upload combined jniLibs
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@v4
         with:
           name: slipstream-jniLibs
           path: jniLibs
