@@ -22,14 +22,15 @@ permissions:
 
 env:
   NDK_VERSION: r27c
-
-  # openssl-vendored builds STATIC libraries only (libcrypto.a, libssl.a).
-  # CMake's find_package(OpenSSL) defaults to searching for shared .so files.
-  # Without this, the OpenSSL headers are found (version 3.6.2 reported) but
-  # the library lookup fails with:
-  #   Could NOT find OpenSSL ... (missing: OPENSSL_CRYPTO_LIBRARY)
-  # Setting OPENSSL_USE_STATIC_LIBS=TRUE makes FindOpenSSL search for .a.
   OPENSSL_USE_STATIC_LIBS: "TRUE"
+
+  # The picoquic fork the Rust source requires.
+  # Mygod/slipstream-picoquic has the Slipstream-specific fields
+  # (slipstream_path_mode, slipstream_no_ack_delay) in picoquic_internal.h.
+  # EndPositive/slipstream-picoquic does NOT have these fields — the
+  # verification in the download step below would fail with that fork.
+  PICOQUIC_REPO: Mygod/slipstream-picoquic
+  PICOQUIC_REF: master
 
 jobs:
   build-android-libs:
@@ -53,66 +54,56 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Download the Picoquic fork declared by this project
+      # Download Mygod/slipstream-picoquic directly — no .gitmodules
+      # dependency. This is the fork the Rust source requires, as evidenced
+      # by the Slipstream-specific fields we verify below.
+      - name: Download Mygod/slipstream-picoquic source
         shell: bash
         run: |
           set -euo pipefail
-
-          # Use the same repository declared by the patched project's .gitmodules.
-          # The archive endpoint follows the repository's default branch and does
-          # not require a Git submodule checkout on the runner or on the user's PC.
-          if [[ ! -f .gitmodules ]]; then
-            echo "::error::.gitmodules is missing; cannot determine the required Picoquic fork."
-            exit 1
-          fi
-          submodule_url="$(git config -f .gitmodules --get submodule.vendor/picoquic.url)"
-          case "${submodule_url}" in
-            https://github.com/*) repo_path="${submodule_url#https://github.com/}" ;;
-            https://github.com/*.git) repo_path="${submodule_url#https://github.com/}" ;;
-            *)
-              echo "::error::Unsupported Picoquic URL in .gitmodules: ${submodule_url}"
-              exit 1
-              ;;
-          esac
-          repo_path="${repo_path%.git}"
-          repo_path="${repo_path%/}"
-          echo "Downloading the Picoquic dependency declared in .gitmodules: ${repo_path}"
-
-          curl --fail --location --retry 3 --retry-delay 2 \
+          echo "Downloading ${PICOQUIC_REPO} @ ${PICOQUIC_REF} ..."
+          curl -fL --retry 3 --retry-delay 2 \
             -H "Accept: application/vnd.github+json" \
-            "https://api.github.com/repos/${repo_path}/zipball" \
-            --output /tmp/picoquic.zip
+            -o /tmp/picoquic.zip \
+            "https://api.github.com/repos/${PICOQUIC_REPO}/zipball/${PICOQUIC_REF}"
 
           rm -rf /tmp/picoquic-extract vendor/picoquic
           mkdir -p /tmp/picoquic-extract vendor/picoquic
           unzip -q /tmp/picoquic.zip -d /tmp/picoquic-extract
+
           extracted_dir="$(find /tmp/picoquic-extract -mindepth 1 -maxdepth 1 -type d -print -quit)"
           if [[ -z "${extracted_dir}" || ! -d "${extracted_dir}" ]]; then
-            echo "::error::Failed to locate the extracted Picoquic source directory."
+            echo "::error::Failed to locate the extracted picoquic source directory"
             ls -la /tmp/picoquic-extract || true
             exit 1
           fi
           cp -a "${extracted_dir}/." vendor/picoquic/
           rm -rf /tmp/picoquic.zip /tmp/picoquic-extract
 
+          echo "── vendor/picoquic contents ──"
+          ls -la vendor/picoquic | head -20
+
           header="vendor/picoquic/picoquic/picoquic_internal.h"
           if [[ ! -f "${header}" ]]; then
-            echo "::error::Picoquic internal header not found at ${header}."
+            echo "::error::picoquic_internal.h not found at ${header}"
             find vendor/picoquic -maxdepth 3 -type f -name 'picoquic_internal.h' -print || true
             exit 1
           fi
 
-          # This Rust patch's C glue requires the two Slipstream-specific fields.
-          # Fail early if a generic/unpatched Picoquic fork was downloaded.
+          # Verify the Slipstream-specific ABI fields exist. If they're
+          # missing, the downloaded fork is wrong (e.g. EndPositive instead
+          # of Mygod), and picoquic.rs's C glue would fail to link.
           for required_field in slipstream_path_mode slipstream_no_ack_delay; do
             if ! grep -Fq "${required_field}" "${header}"; then
-              echo "::error::Downloaded Picoquic fork is incompatible: ${header} lacks ${required_field}."
-              echo "The Rust source expects the Mygod/slipstream-picoquic fork declared in .gitmodules."
+              echo "::error::Downloaded picoquic fork is incompatible: ${header} lacks ${required_field}"
+              echo "::error::Expected Mygod/slipstream-picoquic, got ${PICOQUIC_REPO} @ ${PICOQUIC_REF}"
+              echo "── fields present in header (first 20 slipstream_* matches) ──"
+              grep -oE 'slipstream_[a-z_]+' "${header}" | sort -u | head -20 || true
               exit 1
             fi
-            echo "Verified Picoquic field: ${required_field}"
+            echo "Verified picoquic field: ${required_field}"
           done
-          echo "Picoquic source and Slipstream-specific ABI fields verified."
+          echo "picoquic source and Slipstream-specific ABI fields verified."
 
       - name: Ensure build scripts are executable
         shell: bash
@@ -207,7 +198,7 @@ jobs:
         run: |
           cargo build -p slipstream-client --release \
             --target ${{ matrix.rust_target }} \
-            --features "openssl-vendored,picoquic-minimal-build"
+            --features "slipstream-ffi/openssl-vendored,slipstream-ffi/picoquic-minimal-build"
 
       - name: Build slipstream-server (Android)
         shell: bash
@@ -216,7 +207,7 @@ jobs:
         run: |
           cargo build -p slipstream-server --release \
             --target ${{ matrix.rust_target }} \
-            --features "openssl-vendored,picoquic-minimal-build"
+            --features "slipstream-ffi/openssl-vendored,slipstream-ffi/picoquic-minimal-build"
 
       - name: Dump picoquic build logs (on failure)
         if: failure()
