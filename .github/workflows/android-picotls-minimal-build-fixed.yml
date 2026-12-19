@@ -22,8 +22,6 @@ permissions:
 
 env:
   NDK_VERSION: r27c
-  PICOQUIC_REPO: EndPositive/slipstream-picoquic
-  PICOQUIC_REF: master
 
   # openssl-vendored builds STATIC libraries only (libcrypto.a, libssl.a).
   # CMake's find_package(OpenSSL) defaults to searching for shared .so files.
@@ -55,39 +53,66 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Download picoquic source (no git needed)
+      - name: Download the Picoquic fork declared by this project
         shell: bash
         run: |
           set -euo pipefail
-          echo "Downloading ${PICOQUIC_REPO} @ ${PICOQUIC_REF} ..."
-          curl -fL -o /tmp/picoquic.zip \
-            "https://github.com/${PICOQUIC_REPO}/archive/refs/heads/${PICOQUIC_REF}.zip"
 
-          rm -rf /tmp/picoquic-extract
-          mkdir -p /tmp/picoquic-extract
+          # Use the same repository declared by the patched project's .gitmodules.
+          # The archive endpoint follows the repository's default branch and does
+          # not require a Git submodule checkout on the runner or on the user's PC.
+          if [[ ! -f .gitmodules ]]; then
+            echo "::error::.gitmodules is missing; cannot determine the required Picoquic fork."
+            exit 1
+          fi
+          submodule_url="$(git config -f .gitmodules --get submodule.vendor/picoquic.url)"
+          case "${submodule_url}" in
+            https://github.com/*) repo_path="${submodule_url#https://github.com/}" ;;
+            https://github.com/*.git) repo_path="${submodule_url#https://github.com/}" ;;
+            *)
+              echo "::error::Unsupported Picoquic URL in .gitmodules: ${submodule_url}"
+              exit 1
+              ;;
+          esac
+          repo_path="${repo_path%.git}"
+          repo_path="${repo_path%/}"
+          echo "Downloading the Picoquic dependency declared in .gitmodules: ${repo_path}"
+
+          curl --fail --location --retry 3 --retry-delay 2 \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${repo_path}/zipball" \
+            --output /tmp/picoquic.zip
+
+          rm -rf /tmp/picoquic-extract vendor/picoquic
+          mkdir -p /tmp/picoquic-extract vendor/picoquic
           unzip -q /tmp/picoquic.zip -d /tmp/picoquic-extract
-
-          rm -rf vendor/picoquic
-          mkdir -p vendor/picoquic
-          extracted_dir=$(find /tmp/picoquic-extract -mindepth 1 -maxdepth 1 -type d | head -1)
-          if [[ -n "${extracted_dir}" && -d "${extracted_dir}" ]]; then
-            cp -a "${extracted_dir}/." vendor/picoquic/
-          else
-            echo "::error::Failed to locate extracted picoquic directory"
+          extracted_dir="$(find /tmp/picoquic-extract -mindepth 1 -maxdepth 1 -type d -print -quit)"
+          if [[ -z "${extracted_dir}" || ! -d "${extracted_dir}" ]]; then
+            echo "::error::Failed to locate the extracted Picoquic source directory."
             ls -la /tmp/picoquic-extract || true
             exit 1
           fi
-
+          cp -a "${extracted_dir}/." vendor/picoquic/
           rm -rf /tmp/picoquic.zip /tmp/picoquic-extract
 
-          echo "── vendor/picoquic contents ──"
-          ls -la vendor/picoquic | head -20
-          test -f vendor/picoquic/picoquic/picoquic_internal.h || {
-            echo "::error::picoquic_internal.h not found after extraction"
-            find vendor/picoquic -maxdepth 3 -type d | head -20
+          header="vendor/picoquic/picoquic/picoquic_internal.h"
+          if [[ ! -f "${header}" ]]; then
+            echo "::error::Picoquic internal header not found at ${header}."
+            find vendor/picoquic -maxdepth 3 -type f -name 'picoquic_internal.h' -print || true
             exit 1
-          }
-          echo "picoquic source downloaded and verified."
+          fi
+
+          # This Rust patch's C glue requires the two Slipstream-specific fields.
+          # Fail early if a generic/unpatched Picoquic fork was downloaded.
+          for required_field in slipstream_path_mode slipstream_no_ack_delay; do
+            if ! grep -Fq "${required_field}" "${header}"; then
+              echo "::error::Downloaded Picoquic fork is incompatible: ${header} lacks ${required_field}."
+              echo "The Rust source expects the Mygod/slipstream-picoquic fork declared in .gitmodules."
+              exit 1
+            fi
+            echo "Verified Picoquic field: ${required_field}"
+          done
+          echo "Picoquic source and Slipstream-specific ABI fields verified."
 
       - name: Ensure build scripts are executable
         shell: bash
