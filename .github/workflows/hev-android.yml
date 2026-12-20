@@ -1,0 +1,156 @@
+name: Build HEV Android native library
+
+on:
+  workflow_dispatch:
+    inputs:
+      android-api:
+        description: Minimum Android API level for the HEV shared library.
+        required: false
+        default: "24"
+        type: string
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/hev-android.yml"
+      - "android-integration/hev/**"
+
+permissions:
+  contents: read
+
+env:
+  NDK_VERSION: r27c
+  HEV_VERSION: "2.21.0"
+
+jobs:
+  build-hev:
+    name: Build HEV (${{ matrix.abi }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - abi: arm64-v8a
+            expected_machine: AArch64
+          - abi: armeabi-v7a
+            expected_machine: ARM
+    steps:
+      - name: Check out the Slipstream repository
+        uses: actions/checkout@v6
+
+      - name: Set up Android NDK
+        id: setup-ndk
+        uses: nttld/setup-ndk@v1
+        with:
+          ndk-version: ${{ env.NDK_VERSION }}
+          add-to-path: false
+
+      - name: Download the official HEV source and its submodules
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --recurse-submodules --shallow-submodules \
+            --branch "${HEV_VERSION}" \
+            https://github.com/heiher/hev-socks5-tunnel.git \
+            "${RUNNER_TEMP}/hev-socks5-tunnel"
+          test -f "${RUNNER_TEMP}/hev-socks5-tunnel/Android.mk"
+          test -f "${RUNNER_TEMP}/hev-socks5-tunnel/Application.mk"
+          echo "HEV source pinned to ${HEV_VERSION}"
+
+      - name: Build the real Android shared library
+        shell: bash
+        env:
+          ANDROID_API: ${{ inputs.android-api || '24' }}
+        run: |
+          set -euo pipefail
+          ndk_root="${{ steps.setup-ndk.outputs.ndk-path }}"
+          test -x "${ndk_root}/ndk-build"
+          hev_dir="${RUNNER_TEMP}/hev-socks5-tunnel"
+          mkdir -p "${GITHUB_WORKSPACE}/hev-jniLibs"
+          "${ndk_root}/ndk-build" \
+            NDK_PROJECT_PATH="${hev_dir}" \
+            APP_BUILD_SCRIPT="${hev_dir}/Android.mk" \
+            NDK_APPLICATION_MK="${hev_dir}/Application.mk" \
+            NDK_OUT="${RUNNER_TEMP}/hev-obj/${{ matrix.abi }}" \
+            NDK_LIBS_OUT="${GITHUB_WORKSPACE}/hev-jniLibs" \
+            APP_ABI="${{ matrix.abi }}" \
+            APP_PLATFORM="android-${ANDROID_API}" \
+            APP_OPTIM=release
+
+      - name: Preserve upstream license
+        shell: bash
+        run: |
+          set -euo pipefail
+          hev_dir="${RUNNER_TEMP}/hev-socks5-tunnel"
+          destination="hev-jniLibs/${{ matrix.abi }}"
+          if [[ -f "${hev_dir}/LICENSE" ]]; then
+            cp "${hev_dir}/LICENSE" "${destination}/HEV-LICENSE.txt"
+          elif [[ -f "${hev_dir}/LICENSE.txt" ]]; then
+            cp "${hev_dir}/LICENSE.txt" "${destination}/HEV-LICENSE.txt"
+          else
+            echo "::warning::No standalone HEV license file found in the pinned source archive."
+          fi
+
+      - name: Verify library format and ABI
+        shell: bash
+        run: |
+          set -euo pipefail
+          library="hev-jniLibs/${{ matrix.abi }}/libhev-socks5-tunnel.so"
+          test -s "${library}" || {
+            echo "::error::Expected HEV shared library not found: ${library}"
+            find hev-jniLibs -maxdepth 3 -type f -print || true
+            exit 1
+          }
+          readelf -h "${library}" | grep -Eq 'Type:.*DYN' || {
+            echo "::error::HEV output is not an ELF shared object: ${library}"
+            exit 1
+          }
+          machine="$(readelf -h "${library}" | awk -F: '/Machine:/ {sub(/^[[:space:]]+/, "", $2); print $2}')"
+          [[ "${machine}" == "${{ matrix.expected_machine }}" ]] || {
+            echo "::error::Wrong ABI: got '${machine}', expected '${{ matrix.expected_machine }}'"
+            exit 1
+          }
+          echo "Verified ${library}: ELF shared object, ${machine}"
+          sha256sum "${library}"
+
+      - name: Upload HEV ABI library
+        uses: actions/upload-artifact@v4
+        with:
+          name: hev-jniLibs-${{ matrix.abi }}
+          path: hev-jniLibs/${{ matrix.abi }}/
+          if-no-files-found: error
+          retention-days: 14
+
+  package:
+    name: Package HEV jniLibs
+    needs: build-hev
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download arm64-v8a library
+        uses: actions/download-artifact@v4
+        with:
+          name: hev-jniLibs-arm64-v8a
+          path: hev-jniLibs/arm64-v8a
+
+      - name: Download armeabi-v7a library
+        uses: actions/download-artifact@v4
+        with:
+          name: hev-jniLibs-armeabi-v7a
+          path: hev-jniLibs/armeabi-v7a
+
+      - name: Add version metadata
+        shell: bash
+        run: |
+          set -euo pipefail
+          printf 'HEV version: %s\nAndroid API: %s\n' \
+            "${HEV_VERSION}" "${{ inputs.android-api || '24' }}" \
+            > hev-jniLibs/BUILD-INFO.txt
+          find hev-jniLibs -type f -print | sort
+
+      - name: Upload combined HEV jniLibs
+        uses: actions/upload-artifact@v4
+        with:
+          name: hev-socks5-tunnel-jniLibs
+          path: hev-jniLibs
+          if-no-files-found: error
+          retention-days: 14
